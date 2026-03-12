@@ -7,6 +7,8 @@
 typedef struct _varion_http1_connection_object {
     php_stream *stream;
     zend_bool is_open;
+    zend_bool blocking;
+    double timeout_seconds;
     zend_object std;
 } varion_http1_connection_object;
 
