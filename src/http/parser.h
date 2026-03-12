@@ -1,0 +1,17 @@
+#ifndef VARION_HTTP1_HTTP_PARSER_H
+#define VARION_HTTP1_HTTP_PARSER_H
+
+#include "php.h"
+
+typedef struct _varion_http1_parsed_request {
+    zend_string *method;
+    zend_string *target;
+    zend_string *version;
+    zval headers;
+    zend_string *body;
+} varion_http1_parsed_request;
+
+void varion_http1_parsed_request_destroy(varion_http1_parsed_request *parsed);
+int varion_http1_parse_request(zend_string *raw, varion_http1_parsed_request *out, zend_string **error_message);
+
+#endif /* VARION_HTTP1_HTTP_PARSER_H */

@@ -3,6 +3,9 @@
 #endif
 
 #include "php.h"
+#include "Zend/zend_exceptions.h"
+#include "src/exception.h"
+#include "src/http/parser.h"
 #include "src/object/request.h"
 
 zend_class_entry *varion_http1_request_ce = NULL;
@@ -29,6 +32,10 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_request_get_headers
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_request_get_body, 0, 0, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_varion_http1_request_from_string, 0, 1, Varion\\Http1\\Request, 0)
+    ZEND_ARG_TYPE_INFO(0, rawRequest, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
 PHP_METHOD(Varion_Http1_Request, __construct)
@@ -115,6 +122,49 @@ PHP_METHOD(Varion_Http1_Request, getBody)
     RETURN_STR_COPY(obj->body);
 }
 
+PHP_METHOD(Varion_Http1_Request, fromString)
+{
+    zend_string *raw_request = NULL;
+    varion_http1_parsed_request parsed;
+    zend_string *error_message = NULL;
+    varion_http1_request_object *obj = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_STR(raw_request)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (varion_http1_parse_request(raw_request, &parsed, &error_message) != SUCCESS) {
+        zend_throw_exception(varion_http1_parse_exception_ce, ZSTR_VAL(error_message), 0);
+        zend_string_release(error_message);
+        RETURN_THROWS();
+    }
+
+    object_init_ex(return_value, varion_http1_request_ce);
+    obj = Z_VARION_HTTP1_REQUEST_OBJ_P(return_value);
+
+    zend_string_release(obj->method);
+    obj->method = parsed.method;
+    parsed.method = NULL;
+
+    zend_string_release(obj->target);
+    obj->target = parsed.target;
+    parsed.target = NULL;
+
+    zend_string_release(obj->version);
+    obj->version = parsed.version;
+    parsed.version = NULL;
+
+    zval_ptr_dtor(&obj->headers);
+    ZVAL_COPY_VALUE(&obj->headers, &parsed.headers);
+    ZVAL_UNDEF(&parsed.headers);
+
+    zend_string_release(obj->body);
+    obj->body = parsed.body;
+    parsed.body = NULL;
+
+    varion_http1_parsed_request_destroy(&parsed);
+}
+
 static const zend_function_entry varion_http1_request_methods[] = {
     PHP_ME(Varion_Http1_Request, __construct, arginfo_varion_http1_request___construct, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Request, getMethod, arginfo_varion_http1_request_get_method, ZEND_ACC_PUBLIC)
@@ -122,6 +172,7 @@ static const zend_function_entry varion_http1_request_methods[] = {
     PHP_ME(Varion_Http1_Request, getVersion, arginfo_varion_http1_request_get_version, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Request, getHeaders, arginfo_varion_http1_request_get_headers, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Request, getBody, arginfo_varion_http1_request_get_body, ZEND_ACC_PUBLIC)
+    PHP_ME(Varion_Http1_Request, fromString, arginfo_varion_http1_request_from_string, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_FE_END
 };
 

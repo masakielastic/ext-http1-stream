@@ -3,6 +3,7 @@
 #endif
 
 #include "php.h"
+#include "src/http/serializer.h"
 #include "src/object/response.h"
 
 zend_class_entry *varion_http1_response_ce = NULL;
@@ -29,6 +30,9 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_response_get_header
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_response_get_body, 0, 0, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_response_to_string, 0, 0, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
 PHP_METHOD(Varion_Http1_Response, __construct)
@@ -112,6 +116,24 @@ PHP_METHOD(Varion_Http1_Response, getBody)
     RETURN_STR_COPY(obj->body);
 }
 
+PHP_METHOD(Varion_Http1_Response, toString)
+{
+    varion_http1_response_object *obj = Z_VARION_HTTP1_RESPONSE_OBJ_P(ZEND_THIS);
+    zend_string *serialized = NULL;
+
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    serialized = varion_http1_serialize_response(
+        obj->version,
+        obj->status_code,
+        obj->reason_phrase,
+        &obj->headers,
+        obj->body
+    );
+
+    RETURN_STR(serialized);
+}
+
 static const zend_function_entry varion_http1_response_methods[] = {
     PHP_ME(Varion_Http1_Response, __construct, arginfo_varion_http1_response___construct, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Response, getStatusCode, arginfo_varion_http1_response_get_status_code, ZEND_ACC_PUBLIC)
@@ -119,6 +141,7 @@ static const zend_function_entry varion_http1_response_methods[] = {
     PHP_ME(Varion_Http1_Response, getVersion, arginfo_varion_http1_response_get_version, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Response, getHeaders, arginfo_varion_http1_response_get_headers, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Response, getBody, arginfo_varion_http1_response_get_body, ZEND_ACC_PUBLIC)
+    PHP_ME(Varion_Http1_Response, toString, arginfo_varion_http1_response_to_string, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
