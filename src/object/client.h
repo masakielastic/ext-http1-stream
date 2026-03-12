@@ -2,9 +2,13 @@
 #define VARION_HTTP1_OBJECT_CLIENT_H
 
 #include "php.h"
+#include "main/php_streams.h"
 
 typedef struct _varion_http1_client_object {
     double timeout_seconds;
+    zend_bool keep_alive;
+    php_stream *persistent_stream;
+    zend_string *persistent_endpoint;
     zend_object std;
 } varion_http1_client_object;
 

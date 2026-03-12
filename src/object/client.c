@@ -32,12 +32,34 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_client_set_timeout,
     ZEND_ARG_TYPE_INFO(0, timeoutSeconds, IS_DOUBLE, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_client_set_keep_alive, 0, 1, IS_VOID, 0)
+    ZEND_ARG_TYPE_INFO(0, enabled, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_client_is_keep_alive, 0, 0, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_varion_http1_client_close, 0, 0, IS_VOID, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_varion_http1_client_request, 0, 2, Varion\\Http1\\Response, 0)
     ZEND_ARG_TYPE_INFO(0, method, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO(0, url, IS_STRING, 0)
     ZEND_ARG_ARRAY_INFO(0, headers, 1)
     ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 1)
 ZEND_END_ARG_INFO()
+
+static void varion_http1_client_close_persistent_stream(varion_http1_client_object *obj)
+{
+    if (obj->persistent_stream != NULL) {
+        php_stream_close(obj->persistent_stream);
+        obj->persistent_stream = NULL;
+    }
+    if (obj->persistent_endpoint != NULL) {
+        zend_string_release(obj->persistent_endpoint);
+        obj->persistent_endpoint = NULL;
+    }
+}
 
 static int varion_http1_client_make_timeval(double timeout_seconds, struct timeval *tv, int arg_no)
 {
@@ -111,6 +133,40 @@ static zend_bool varion_http1_client_value_has_chunked_token(const char *value, 
         varion_http1_client_trim_lws(&token_start, &token_len);
         if (token_len == sizeof("chunked") - 1 &&
             zend_binary_strcasecmp(token_start, token_len, "chunked", sizeof("chunked") - 1) == 0) {
+            return 1;
+        }
+
+        cursor = (token_end < end) ? token_end + 1 : end;
+    }
+
+    return 0;
+}
+
+static zend_bool varion_http1_client_value_has_token(const char *value, size_t len, const char *token, size_t token_len)
+{
+    const char *cursor = value;
+    const char *end = value + len;
+
+    while (cursor < end) {
+        const char *token_start = cursor;
+        const char *token_end = NULL;
+        size_t current_len = 0;
+
+        while (token_start < end && (token_start[0] == ' ' || token_start[0] == '\t' || token_start[0] == ',')) {
+            token_start++;
+        }
+        if (token_start >= end) {
+            break;
+        }
+
+        token_end = token_start;
+        while (token_end < end && token_end[0] != ',') {
+            token_end++;
+        }
+
+        current_len = (size_t) (token_end - token_start);
+        varion_http1_client_trim_lws(&token_start, &current_len);
+        if (current_len == token_len && zend_binary_strcasecmp(token_start, current_len, token, token_len) == 0) {
             return 1;
         }
 
@@ -401,6 +457,37 @@ PHP_METHOD(Varion_Http1_Client, setTimeout)
     obj->timeout_seconds = timeout_seconds;
 }
 
+PHP_METHOD(Varion_Http1_Client, setKeepAlive)
+{
+    varion_http1_client_object *obj = Z_VARION_HTTP1_CLIENT_OBJ_P(ZEND_THIS);
+    zend_bool enabled = 0;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_BOOL(enabled)
+    ZEND_PARSE_PARAMETERS_END();
+
+    obj->keep_alive = enabled ? 1 : 0;
+    if (!obj->keep_alive) {
+        varion_http1_client_close_persistent_stream(obj);
+    }
+}
+
+PHP_METHOD(Varion_Http1_Client, isKeepAlive)
+{
+    varion_http1_client_object *obj = Z_VARION_HTTP1_CLIENT_OBJ_P(ZEND_THIS);
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    RETURN_BOOL(obj->keep_alive);
+}
+
+PHP_METHOD(Varion_Http1_Client, close)
+{
+    varion_http1_client_object *obj = Z_VARION_HTTP1_CLIENT_OBJ_P(ZEND_THIS);
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    varion_http1_client_close_persistent_stream(obj);
+}
+
 PHP_METHOD(Varion_Http1_Client, request)
 {
     varion_http1_client_object *obj = Z_VARION_HTTP1_CLIENT_OBJ_P(ZEND_THIS);
@@ -416,11 +503,14 @@ PHP_METHOD(Varion_Http1_Client, request)
     zend_string *host_header_value = NULL;
     struct timeval tv;
     php_stream *stream = NULL;
+    zend_bool using_persistent_stream = 0;
     smart_str request_payload = {0};
     zend_bool has_host = 0;
     zend_bool has_content_length = 0;
     zend_bool has_transfer_encoding_chunked = 0;
     zend_bool has_connection = 0;
+    zend_bool request_connection_close = 0;
+    zend_bool response_connection_close = 0;
     zend_string *raw_response = NULL;
     zend_string *error_message = NULL;
     varion_http1_parsed_response parsed_response;
@@ -504,12 +594,28 @@ PHP_METHOD(Varion_Http1_Client, request)
     php_url_free(parsed_url);
     parsed_url = NULL;
 
-    stream = php_stream_open_wrapper_ex(ZSTR_VAL(endpoint), "r+", 0, NULL, NULL);
-    zend_string_release(endpoint);
-    endpoint = NULL;
-    if (stream == NULL) {
-        zend_throw_exception_ex(varion_http1_io_exception_ce, 0, "Failed to connect to %s", ZSTR_VAL(url));
-        goto cleanup;
+    if (obj->keep_alive &&
+        obj->persistent_stream != NULL &&
+        obj->persistent_endpoint != NULL &&
+        zend_string_equals(obj->persistent_endpoint, endpoint)) {
+        stream = obj->persistent_stream;
+        using_persistent_stream = 1;
+    } else if (obj->keep_alive) {
+        varion_http1_client_close_persistent_stream(obj);
+        stream = php_stream_open_wrapper_ex(ZSTR_VAL(endpoint), "r+", 0, NULL, NULL);
+        if (stream == NULL) {
+            zend_throw_exception_ex(varion_http1_io_exception_ce, 0, "Failed to connect to %s", ZSTR_VAL(url));
+            goto cleanup;
+        }
+        obj->persistent_stream = stream;
+        obj->persistent_endpoint = zend_string_copy(endpoint);
+        using_persistent_stream = 1;
+    } else {
+        stream = php_stream_open_wrapper_ex(ZSTR_VAL(endpoint), "r+", 0, NULL, NULL);
+        if (stream == NULL) {
+            zend_throw_exception_ex(varion_http1_io_exception_ce, 0, "Failed to connect to %s", ZSTR_VAL(url));
+            goto cleanup;
+        }
     }
 
     if (php_stream_set_option(stream, PHP_STREAM_OPTION_BLOCKING, 1, NULL) != PHP_STREAM_OPTION_RETURN_OK ||
@@ -530,6 +636,16 @@ PHP_METHOD(Varion_Http1_Client, request)
                 has_content_length = 1;
             } else if (zend_string_equals_literal_ci(header_key, "Connection")) {
                 has_connection = 1;
+                header_value_str = zval_get_string(header_value);
+                if (varion_http1_client_value_has_token(
+                        ZSTR_VAL(header_value_str),
+                        ZSTR_LEN(header_value_str),
+                        "close",
+                        sizeof("close") - 1
+                    )) {
+                    request_connection_close = 1;
+                }
+                zend_string_release(header_value_str);
             } else if (zend_string_equals_literal_ci(header_key, "Transfer-Encoding")) {
                 header_value_str = zval_get_string(header_value);
                 if (varion_http1_client_value_has_chunked_token(ZSTR_VAL(header_value_str), ZSTR_LEN(header_value_str))) {
@@ -567,7 +683,12 @@ PHP_METHOD(Varion_Http1_Client, request)
     }
 
     if (!has_connection) {
-        smart_str_appends(&request_payload, "Connection: close\r\n");
+        if (obj->keep_alive) {
+            smart_str_appends(&request_payload, "Connection: keep-alive\r\n");
+        } else {
+            smart_str_appends(&request_payload, "Connection: close\r\n");
+            request_connection_close = 1;
+        }
     }
     if (!has_content_length && !has_transfer_encoding_chunked) {
         smart_str_appends(&request_payload, "Content-Length: ");
@@ -609,6 +730,30 @@ PHP_METHOD(Varion_Http1_Client, request)
         goto cleanup;
     }
 
+    {
+        zval *response_header_value = NULL;
+        zend_string *response_header_key = NULL;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL(parsed_response.headers), response_header_key, response_header_value) {
+            zend_string *response_header_str = NULL;
+            if (response_header_key == NULL) {
+                continue;
+            }
+            if (!zend_string_equals_literal_ci(response_header_key, "Connection")) {
+                continue;
+            }
+            response_header_str = zval_get_string(response_header_value);
+            if (varion_http1_client_value_has_token(
+                    ZSTR_VAL(response_header_str),
+                    ZSTR_LEN(response_header_str),
+                    "close",
+                    sizeof("close") - 1
+                )) {
+                response_connection_close = 1;
+            }
+            zend_string_release(response_header_str);
+        } ZEND_HASH_FOREACH_END();
+    }
+
     object_init_ex(return_value, varion_http1_response_ce);
     response_obj = Z_VARION_HTTP1_RESPONSE_OBJ_P(return_value);
 
@@ -634,7 +779,13 @@ PHP_METHOD(Varion_Http1_Client, request)
 
 cleanup:
     if (stream != NULL) {
-        php_stream_close(stream);
+        if (using_persistent_stream) {
+            if (!ok || request_connection_close || response_connection_close || !obj->keep_alive) {
+                varion_http1_client_close_persistent_stream(obj);
+            }
+        } else {
+            php_stream_close(stream);
+        }
     }
     if (target != NULL) {
         zend_string_release(target);
@@ -668,6 +819,9 @@ static const zend_function_entry varion_http1_client_methods[] = {
     PHP_ME(Varion_Http1_Client, __construct, arginfo_varion_http1_client___construct, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Client, getTimeout, arginfo_varion_http1_client_get_timeout, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Client, setTimeout, arginfo_varion_http1_client_set_timeout, ZEND_ACC_PUBLIC)
+    PHP_ME(Varion_Http1_Client, setKeepAlive, arginfo_varion_http1_client_set_keep_alive, ZEND_ACC_PUBLIC)
+    PHP_ME(Varion_Http1_Client, isKeepAlive, arginfo_varion_http1_client_is_keep_alive, ZEND_ACC_PUBLIC)
+    PHP_ME(Varion_Http1_Client, close, arginfo_varion_http1_client_close, ZEND_ACC_PUBLIC)
     PHP_ME(Varion_Http1_Client, request, arginfo_varion_http1_client_request, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
@@ -676,7 +830,9 @@ static void varion_http1_client_free_obj(zend_object *object)
 {
     varion_http1_client_object *obj = varion_http1_client_from_obj(object);
 
+    varion_http1_client_close_persistent_stream(obj);
     obj->timeout_seconds = 0.0;
+    obj->keep_alive = 0;
     zend_object_std_dtor(&obj->std);
 }
 
@@ -688,6 +844,9 @@ static zend_object *varion_http1_client_create_object(zend_class_entry *ce)
     object_properties_init(&obj->std, ce);
 
     obj->timeout_seconds = 5.0;
+    obj->keep_alive = 0;
+    obj->persistent_stream = NULL;
+    obj->persistent_endpoint = NULL;
     obj->std.handlers = &varion_http1_client_object_handlers;
 
     return &obj->std;
