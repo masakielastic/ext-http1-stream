@@ -11,7 +11,17 @@ typedef struct _varion_http1_parsed_request {
     zend_string *body;
 } varion_http1_parsed_request;
 
+typedef struct _varion_http1_parsed_response {
+    zend_long status_code;
+    zend_string *reason_phrase;
+    zend_string *version;
+    zval headers;
+    zend_string *body;
+} varion_http1_parsed_response;
+
 void varion_http1_parsed_request_destroy(varion_http1_parsed_request *parsed);
 int varion_http1_parse_request(zend_string *raw, varion_http1_parsed_request *out, zend_string **error_message);
+void varion_http1_parsed_response_destroy(varion_http1_parsed_response *parsed);
+int varion_http1_parse_response(zend_string *raw, varion_http1_parsed_response *out, zend_string **error_message);
 
 #endif /* VARION_HTTP1_HTTP_PARSER_H */
