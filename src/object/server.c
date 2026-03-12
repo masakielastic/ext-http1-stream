@@ -147,11 +147,46 @@ static void varion_http1_server_trim_lws(const char **start, size_t *len)
     }
 }
 
+static zend_bool varion_http1_server_value_has_chunked_token(const char *value, size_t len)
+{
+    const char *cursor = value;
+    const char *end = value + len;
+
+    while (cursor < end) {
+        const char *token_start = cursor;
+        const char *token_end = NULL;
+        size_t token_len = 0;
+
+        while (token_start < end && (token_start[0] == ' ' || token_start[0] == '\t' || token_start[0] == ',')) {
+            token_start++;
+        }
+        if (token_start >= end) {
+            break;
+        }
+
+        token_end = token_start;
+        while (token_end < end && token_end[0] != ',') {
+            token_end++;
+        }
+
+        token_len = (size_t) (token_end - token_start);
+        varion_http1_server_trim_lws(&token_start, &token_len);
+        if (token_len == sizeof("chunked") - 1 && strncasecmp(token_start, "chunked", sizeof("chunked") - 1) == 0) {
+            return 1;
+        }
+
+        cursor = (token_end < end) ? token_end + 1 : end;
+    }
+
+    return 0;
+}
+
 static int varion_http1_server_parse_content_length(
     const char *head_start,
     size_t head_len,
     zend_bool *has_content_length,
     size_t *content_length,
+    zend_bool *is_chunked,
     zend_string **error_text
 )
 {
@@ -161,6 +196,7 @@ static int varion_http1_server_parse_content_length(
 
     *has_content_length = 0;
     *content_length = 0;
+    *is_chunked = 0;
 
     {
         const char *scan = cursor;
@@ -244,6 +280,10 @@ static int varion_http1_server_parse_content_length(
 
             *has_content_length = 1;
             *content_length = parsed_len;
+        } else if (name_len == sizeof("Transfer-Encoding") - 1 &&
+                   strncasecmp(name, "Transfer-Encoding", sizeof("Transfer-Encoding") - 1) == 0 &&
+                   varion_http1_server_value_has_chunked_token(value, value_len)) {
+            *is_chunked = 1;
         }
 
         cursor = line_end + 2;
@@ -259,7 +299,9 @@ static int varion_http1_server_read_request_payload(php_stream *client, zend_str
     size_t header_len = 0;
     size_t target_len = 0;
     zend_bool has_content_length = 0;
+    zend_bool is_chunked = 0;
     size_t content_length = 0;
+    size_t chunked_consumed = 0;
 
     while (1) {
         char chunk[VARION_HTTP1_SERVER_READ_CHUNK];
@@ -298,6 +340,7 @@ static int varion_http1_server_read_request_payload(php_stream *client, zend_str
                 header_len,
                 &has_content_length,
                 &content_length,
+                &is_chunked,
                 error_text
             ) != SUCCESS) {
             smart_str_free(&buffer);
@@ -305,7 +348,31 @@ static int varion_http1_server_read_request_payload(php_stream *client, zend_str
         }
 
         target_len = header_len + 4 + (has_content_length ? content_length : 0);
-        if (ZSTR_LEN(buffer.s) >= target_len) {
+        if (has_content_length && ZSTR_LEN(buffer.s) >= target_len) {
+            break;
+        }
+        if (is_chunked) {
+            const char *body = ZSTR_VAL(buffer.s) + header_len + 4;
+            size_t body_len = ZSTR_LEN(buffer.s) - (header_len + 4);
+            varion_http1_chunked_state chunked_state = varion_http1_chunked_body_inspect(
+                body,
+                body_len,
+                &chunked_consumed,
+                error_text
+            );
+
+            if (chunked_state == VARION_HTTP1_CHUNKED_INVALID) {
+                smart_str_free(&buffer);
+                return FAILURE;
+            }
+            if (chunked_state == VARION_HTTP1_CHUNKED_COMPLETE) {
+                target_len = header_len + 4 + chunked_consumed;
+                if (ZSTR_LEN(buffer.s) >= target_len) {
+                    break;
+                }
+            }
+        }
+        if (!has_content_length && !is_chunked) {
             break;
         }
     }
@@ -328,6 +395,7 @@ static int varion_http1_server_read_request_payload(php_stream *client, zend_str
             header_len,
             &has_content_length,
             &content_length,
+            &is_chunked,
             error_text
         ) != SUCCESS) {
         smart_str_free(&buffer);
@@ -335,14 +403,38 @@ static int varion_http1_server_read_request_payload(php_stream *client, zend_str
     }
 
     target_len = header_len + 4 + (has_content_length ? content_length : 0);
-    if (ZSTR_LEN(buffer.s) < target_len) {
+    if (has_content_length && ZSTR_LEN(buffer.s) < target_len) {
         *error_text = zend_string_init("Incomplete request payload", sizeof("Incomplete request payload") - 1, 0);
         smart_str_free(&buffer);
         return FAILURE;
     }
+    if (is_chunked) {
+        const char *body = ZSTR_VAL(buffer.s) + header_len + 4;
+        size_t body_len = ZSTR_LEN(buffer.s) - (header_len + 4);
+        varion_http1_chunked_state chunked_state = varion_http1_chunked_body_inspect(
+            body,
+            body_len,
+            &chunked_consumed,
+            error_text
+        );
+
+        if (chunked_state == VARION_HTTP1_CHUNKED_INVALID) {
+            smart_str_free(&buffer);
+            return FAILURE;
+        }
+        if (chunked_state != VARION_HTTP1_CHUNKED_COMPLETE) {
+            *error_text = zend_string_init("Incomplete chunked request body", sizeof("Incomplete chunked request body") - 1, 0);
+            smart_str_free(&buffer);
+            return FAILURE;
+        }
+        target_len = header_len + 4 + chunked_consumed;
+    }
+    if (!has_content_length && !is_chunked) {
+        target_len = header_len + 4;
+    }
 
     smart_str_0(&buffer);
-    if (ZSTR_LEN(buffer.s) > target_len) {
+    if ((has_content_length || is_chunked) && ZSTR_LEN(buffer.s) > target_len) {
         zend_string *truncated = zend_string_init(ZSTR_VAL(buffer.s), target_len, 0);
         zend_string_release(buffer.s);
         buffer.s = truncated;

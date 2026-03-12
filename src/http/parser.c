@@ -5,7 +5,10 @@
 #include "php.h"
 #include "src/http/parser.h"
 
+#include "Zend/zend_smart_str.h"
+
 #include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 static zend_string *varion_http1_make_error(const char *message)
@@ -49,6 +52,251 @@ static const char *varion_http1_find_crlf(const char *start, const char *end)
     }
 
     return NULL;
+}
+
+static int varion_http1_parse_hex_size(const char *input, size_t len, size_t *out)
+{
+    size_t value = 0;
+    size_t i;
+
+    if (len == 0) {
+        return FAILURE;
+    }
+
+    for (i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char) input[i];
+        size_t digit = 0;
+
+        if (ch >= '0' && ch <= '9') {
+            digit = (size_t) (ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = (size_t) (10 + (ch - 'a'));
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = (size_t) (10 + (ch - 'A'));
+        } else {
+            return FAILURE;
+        }
+
+        if (value > ((SIZE_MAX - digit) / 16)) {
+            return FAILURE;
+        }
+        value = (value * 16) + digit;
+    }
+
+    *out = value;
+    return SUCCESS;
+}
+
+static zend_bool varion_http1_value_has_chunked_token(const char *value, size_t len)
+{
+    const char *cursor = value;
+    const char *end = value + len;
+
+    while (cursor < end) {
+        const char *token_start = cursor;
+        const char *token_end = NULL;
+        size_t token_len = 0;
+
+        while (token_start < end && (token_start[0] == ' ' || token_start[0] == '\t' || token_start[0] == ',')) {
+            token_start++;
+        }
+        if (token_start >= end) {
+            break;
+        }
+
+        token_end = token_start;
+        while (token_end < end && token_end[0] != ',') {
+            token_end++;
+        }
+
+        token_len = (size_t) (token_end - token_start);
+        varion_http1_trim_ascii(&token_start, &token_len);
+        if (token_len == sizeof("chunked") - 1 &&
+            zend_binary_strcasecmp(token_start, token_len, "chunked", sizeof("chunked") - 1) == 0) {
+            return 1;
+        }
+
+        cursor = (token_end < end) ? token_end + 1 : end;
+    }
+
+    return 0;
+}
+
+static zend_bool varion_http1_headers_have_chunked_transfer(zval *headers)
+{
+    zval *value = NULL;
+    zend_string *key = NULL;
+
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(headers), key, value) {
+        zend_string *value_str = NULL;
+
+        if (key == NULL) {
+            continue;
+        }
+        if (zend_binary_strcasecmp(ZSTR_VAL(key), ZSTR_LEN(key), "Transfer-Encoding", sizeof("Transfer-Encoding") - 1) != 0) {
+            continue;
+        }
+
+        value_str = zval_get_string(value);
+        if (varion_http1_value_has_chunked_token(ZSTR_VAL(value_str), ZSTR_LEN(value_str))) {
+            zend_string_release(value_str);
+            return 1;
+        }
+        zend_string_release(value_str);
+    } ZEND_HASH_FOREACH_END();
+
+    return 0;
+}
+
+varion_http1_chunked_state varion_http1_chunked_body_inspect(
+    const char *body,
+    size_t len,
+    size_t *consumed,
+    zend_string **error_message
+)
+{
+    const char *cursor = body;
+    const char *end = body + len;
+
+    if (consumed != NULL) {
+        *consumed = 0;
+    }
+
+    while (1) {
+        const char *line_end = varion_http1_find_crlf(cursor, end);
+        const char *line = cursor;
+        size_t line_len = 0;
+        const char *semicolon = NULL;
+        size_t chunk_size = 0;
+
+        if (line_end == NULL) {
+            if (consumed != NULL) {
+                *consumed = (size_t) (cursor - body);
+            }
+            return VARION_HTTP1_CHUNKED_INCOMPLETE;
+        }
+
+        line_len = (size_t) (line_end - line);
+        semicolon = memchr(line, ';', line_len);
+        if (semicolon != NULL) {
+            line_len = (size_t) (semicolon - line);
+        }
+        varion_http1_trim_ascii(&line, &line_len);
+
+        if (varion_http1_parse_hex_size(line, line_len, &chunk_size) != SUCCESS) {
+            varion_http1_set_error(error_message, "Invalid chunk size line");
+            return VARION_HTTP1_CHUNKED_INVALID;
+        }
+
+        cursor = line_end + 2;
+        if (chunk_size == 0) {
+            while (1) {
+                const char *trailer_end = varion_http1_find_crlf(cursor, end);
+                if (trailer_end == NULL) {
+                    if (consumed != NULL) {
+                        *consumed = (size_t) (cursor - body);
+                    }
+                    return VARION_HTTP1_CHUNKED_INCOMPLETE;
+                }
+                if (trailer_end == cursor) {
+                    cursor = trailer_end + 2;
+                    if (consumed != NULL) {
+                        *consumed = (size_t) (cursor - body);
+                    }
+                    return VARION_HTTP1_CHUNKED_COMPLETE;
+                }
+                cursor = trailer_end + 2;
+            }
+        }
+
+        if (chunk_size > SIZE_MAX - 2) {
+            varion_http1_set_error(error_message, "Chunk size is too large");
+            return VARION_HTTP1_CHUNKED_INVALID;
+        }
+        if ((size_t) (end - cursor) < chunk_size + 2) {
+            if (consumed != NULL) {
+                *consumed = (size_t) (cursor - body);
+            }
+            return VARION_HTTP1_CHUNKED_INCOMPLETE;
+        }
+
+        cursor += chunk_size;
+        if (cursor[0] != '\r' || cursor[1] != '\n') {
+            varion_http1_set_error(error_message, "Malformed chunk terminator");
+            return VARION_HTTP1_CHUNKED_INVALID;
+        }
+        cursor += 2;
+    }
+}
+
+int varion_http1_decode_chunked_body(
+    const char *body,
+    size_t len,
+    zend_string **decoded,
+    zend_string **error_message
+)
+{
+    varion_http1_chunked_state state;
+    size_t consumed = 0;
+    const char *cursor = body;
+    const char *end = body + len;
+    smart_str output = {0};
+
+    state = varion_http1_chunked_body_inspect(body, len, &consumed, error_message);
+    if (state == VARION_HTTP1_CHUNKED_INVALID) {
+        return FAILURE;
+    }
+    if (state == VARION_HTTP1_CHUNKED_INCOMPLETE) {
+        varion_http1_set_error(error_message, "Incomplete chunked body");
+        return FAILURE;
+    }
+    if (consumed != len) {
+        varion_http1_set_error(error_message, "Unexpected bytes after chunked body");
+        return FAILURE;
+    }
+
+    while (cursor < end) {
+        const char *line_end = varion_http1_find_crlf(cursor, end);
+        const char *line = cursor;
+        size_t line_len = 0;
+        const char *semicolon = NULL;
+        size_t chunk_size = 0;
+
+        if (line_end == NULL) {
+            smart_str_free(&output);
+            varion_http1_set_error(error_message, "Incomplete chunk size line");
+            return FAILURE;
+        }
+
+        line_len = (size_t) (line_end - line);
+        semicolon = memchr(line, ';', line_len);
+        if (semicolon != NULL) {
+            line_len = (size_t) (semicolon - line);
+        }
+        varion_http1_trim_ascii(&line, &line_len);
+        if (varion_http1_parse_hex_size(line, line_len, &chunk_size) != SUCCESS) {
+            smart_str_free(&output);
+            varion_http1_set_error(error_message, "Invalid chunk size line");
+            return FAILURE;
+        }
+
+        cursor = line_end + 2;
+        if (chunk_size == 0) {
+            break;
+        }
+
+        smart_str_appendl(&output, cursor, chunk_size);
+        cursor += chunk_size + 2;
+    }
+
+    smart_str_0(&output);
+    if (output.s == NULL) {
+        *decoded = zend_string_init("", 0, 0);
+    } else {
+        *decoded = output.s;
+    }
+
+    return SUCCESS;
 }
 
 void varion_http1_parsed_request_destroy(varion_http1_parsed_request *parsed)
@@ -247,7 +495,18 @@ int varion_http1_parse_request(zend_string *raw, varion_http1_parsed_request *ou
         cursor = header_end + 2;
     }
 
-    out->body = zend_string_init(head_end + 4, (size_t) (buffer_end - (head_end + 4)), 0);
+    {
+        const char *raw_body = head_end + 4;
+        size_t raw_body_len = (size_t) (buffer_end - raw_body);
+
+        if (varion_http1_headers_have_chunked_transfer(&out->headers)) {
+            if (varion_http1_decode_chunked_body(raw_body, raw_body_len, &out->body, error_message) != SUCCESS) {
+                goto fail;
+            }
+        } else {
+            out->body = zend_string_init(raw_body, raw_body_len, 0);
+        }
+    }
 
     return SUCCESS;
 
@@ -414,7 +673,18 @@ int varion_http1_parse_response(zend_string *raw, varion_http1_parsed_response *
         cursor = header_end + 2;
     }
 
-    out->body = zend_string_init(head_end + 4, (size_t) (buffer_end - (head_end + 4)), 0);
+    {
+        const char *raw_body = head_end + 4;
+        size_t raw_body_len = (size_t) (buffer_end - raw_body);
+
+        if (varion_http1_headers_have_chunked_transfer(&out->headers)) {
+            if (varion_http1_decode_chunked_body(raw_body, raw_body_len, &out->body, error_message) != SUCCESS) {
+                goto fail;
+            }
+        } else {
+            out->body = zend_string_init(raw_body, raw_body_len, 0);
+        }
+    }
     return SUCCESS;
 
 fail:

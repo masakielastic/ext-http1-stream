@@ -85,11 +85,47 @@ static void varion_http1_client_trim_lws(const char **start, size_t *len)
     }
 }
 
+static zend_bool varion_http1_client_value_has_chunked_token(const char *value, size_t len)
+{
+    const char *cursor = value;
+    const char *end = value + len;
+
+    while (cursor < end) {
+        const char *token_start = cursor;
+        const char *token_end = NULL;
+        size_t token_len = 0;
+
+        while (token_start < end && (token_start[0] == ' ' || token_start[0] == '\t' || token_start[0] == ',')) {
+            token_start++;
+        }
+        if (token_start >= end) {
+            break;
+        }
+
+        token_end = token_start;
+        while (token_end < end && token_end[0] != ',') {
+            token_end++;
+        }
+
+        token_len = (size_t) (token_end - token_start);
+        varion_http1_client_trim_lws(&token_start, &token_len);
+        if (token_len == sizeof("chunked") - 1 &&
+            zend_binary_strcasecmp(token_start, token_len, "chunked", sizeof("chunked") - 1) == 0) {
+            return 1;
+        }
+
+        cursor = (token_end < end) ? token_end + 1 : end;
+    }
+
+    return 0;
+}
+
 static int varion_http1_client_parse_content_length(
     const char *head_start,
     size_t head_len,
     zend_bool *has_content_length,
     size_t *content_length,
+    zend_bool *is_chunked,
     zend_string **error_message
 )
 {
@@ -99,6 +135,7 @@ static int varion_http1_client_parse_content_length(
 
     *has_content_length = 0;
     *content_length = 0;
+    *is_chunked = 0;
 
     while (cursor < head_end) {
         const char *colon = NULL;
@@ -157,6 +194,10 @@ static int varion_http1_client_parse_content_length(
 
             *has_content_length = 1;
             *content_length = parsed_len;
+        } else if (name_len == sizeof("Transfer-Encoding") - 1 &&
+                   zend_binary_strcasecmp(name, name_len, "Transfer-Encoding", sizeof("Transfer-Encoding") - 1) == 0 &&
+                   varion_http1_client_value_has_chunked_token(value, value_len)) {
+            *is_chunked = 1;
         }
 
         cursor = (line_end < head_end) ? line_end + 1 : head_end;
@@ -189,8 +230,11 @@ static int varion_http1_client_read_response_payload(php_stream *stream, zend_st
 {
     smart_str buffer = {0};
     zend_bool has_content_length = 0;
+    zend_bool is_chunked = 0;
     size_t content_length = 0;
     size_t expected_total_len = 0;
+    size_t header_len = 0;
+    size_t chunked_consumed = 0;
     zend_bool header_parsed = 0;
 
     while (1) {
@@ -218,12 +262,13 @@ static int varion_http1_client_read_response_payload(php_stream *stream, zend_st
         if (!header_parsed && buffer.s != NULL) {
             const char *head_end = varion_http1_client_find_header_terminator(ZSTR_VAL(buffer.s), ZSTR_LEN(buffer.s));
             if (head_end != NULL) {
-                size_t header_len = (size_t) (head_end - ZSTR_VAL(buffer.s));
+                header_len = (size_t) (head_end - ZSTR_VAL(buffer.s));
                 if (varion_http1_client_parse_content_length(
                         ZSTR_VAL(buffer.s),
                         header_len,
                         &has_content_length,
                         &content_length,
+                        &is_chunked,
                         error_message
                     ) != SUCCESS) {
                     smart_str_free(&buffer);
@@ -235,8 +280,31 @@ static int varion_http1_client_read_response_payload(php_stream *stream, zend_st
             }
         }
 
-        if (header_parsed && has_content_length && buffer.s != NULL && ZSTR_LEN(buffer.s) >= expected_total_len) {
-            break;
+        if (header_parsed && buffer.s != NULL) {
+            if (has_content_length && ZSTR_LEN(buffer.s) >= expected_total_len) {
+                break;
+            }
+            if (is_chunked) {
+                const char *body = ZSTR_VAL(buffer.s) + header_len + 4;
+                size_t body_len = ZSTR_LEN(buffer.s) - (header_len + 4);
+                varion_http1_chunked_state chunked_state = varion_http1_chunked_body_inspect(
+                    body,
+                    body_len,
+                    &chunked_consumed,
+                    error_message
+                );
+
+                if (chunked_state == VARION_HTTP1_CHUNKED_INVALID) {
+                    smart_str_free(&buffer);
+                    return FAILURE;
+                }
+                if (chunked_state == VARION_HTTP1_CHUNKED_COMPLETE) {
+                    expected_total_len = header_len + 4 + chunked_consumed;
+                    if (ZSTR_LEN(buffer.s) >= expected_total_len) {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -257,9 +325,30 @@ static int varion_http1_client_read_response_payload(php_stream *stream, zend_st
         smart_str_free(&buffer);
         return FAILURE;
     }
+    if (is_chunked) {
+        const char *body = ZSTR_VAL(buffer.s) + header_len + 4;
+        size_t body_len = ZSTR_LEN(buffer.s) - (header_len + 4);
+        varion_http1_chunked_state chunked_state = varion_http1_chunked_body_inspect(
+            body,
+            body_len,
+            &chunked_consumed,
+            error_message
+        );
+
+        if (chunked_state == VARION_HTTP1_CHUNKED_INVALID) {
+            smart_str_free(&buffer);
+            return FAILURE;
+        }
+        if (chunked_state != VARION_HTTP1_CHUNKED_COMPLETE) {
+            *error_message = zend_string_init("Incomplete chunked response body", sizeof("Incomplete chunked response body") - 1, 0);
+            smart_str_free(&buffer);
+            return FAILURE;
+        }
+        expected_total_len = header_len + 4 + chunked_consumed;
+    }
 
     smart_str_0(&buffer);
-    if (has_content_length && ZSTR_LEN(buffer.s) > expected_total_len) {
+    if ((has_content_length || is_chunked) && ZSTR_LEN(buffer.s) > expected_total_len) {
         zend_string *truncated = zend_string_init(ZSTR_VAL(buffer.s), expected_total_len, 0);
         zend_string_release(buffer.s);
         buffer.s = truncated;
@@ -330,6 +419,7 @@ PHP_METHOD(Varion_Http1_Client, request)
     smart_str request_payload = {0};
     zend_bool has_host = 0;
     zend_bool has_content_length = 0;
+    zend_bool has_transfer_encoding_chunked = 0;
     zend_bool has_connection = 0;
     zend_string *raw_response = NULL;
     zend_string *error_message = NULL;
@@ -430,6 +520,7 @@ PHP_METHOD(Varion_Http1_Client, request)
 
     if (headers != NULL) {
         ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(headers), header_key, header_value) {
+            zend_string *header_value_str = NULL;
             if (header_key == NULL) {
                 continue;
             }
@@ -439,6 +530,12 @@ PHP_METHOD(Varion_Http1_Client, request)
                 has_content_length = 1;
             } else if (zend_string_equals_literal_ci(header_key, "Connection")) {
                 has_connection = 1;
+            } else if (zend_string_equals_literal_ci(header_key, "Transfer-Encoding")) {
+                header_value_str = zval_get_string(header_value);
+                if (varion_http1_client_value_has_chunked_token(ZSTR_VAL(header_value_str), ZSTR_LEN(header_value_str))) {
+                    has_transfer_encoding_chunked = 1;
+                }
+                zend_string_release(header_value_str);
             }
         } ZEND_HASH_FOREACH_END();
     }
@@ -472,14 +569,22 @@ PHP_METHOD(Varion_Http1_Client, request)
     if (!has_connection) {
         smart_str_appends(&request_payload, "Connection: close\r\n");
     }
-    if (!has_content_length) {
+    if (!has_content_length && !has_transfer_encoding_chunked) {
         smart_str_appends(&request_payload, "Content-Length: ");
         smart_str_append_long(&request_payload, (zend_long) ZSTR_LEN(body));
         smart_str_appends(&request_payload, "\r\n");
     }
 
     smart_str_appends(&request_payload, "\r\n");
-    if (ZSTR_LEN(body) > 0) {
+    if (has_transfer_encoding_chunked) {
+        if (ZSTR_LEN(body) > 0) {
+            smart_str_append_printf(&request_payload, "%zx", ZSTR_LEN(body));
+            smart_str_appends(&request_payload, "\r\n");
+            smart_str_append(&request_payload, body);
+            smart_str_appends(&request_payload, "\r\n");
+        }
+        smart_str_appends(&request_payload, "0\r\n\r\n");
+    } else if (ZSTR_LEN(body) > 0) {
         smart_str_append(&request_payload, body);
     }
     smart_str_0(&request_payload);
