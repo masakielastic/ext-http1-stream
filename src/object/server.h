@@ -2,11 +2,14 @@
 #define VARION_HTTP1_OBJECT_SERVER_H
 
 #include "php.h"
+#include "main/php_streams.h"
 
 typedef struct _varion_http1_server_object {
     zend_string *address;
     zend_long port;
     zend_long backlog;
+    php_stream *listener;
+    zend_bool is_listening;
     zend_object std;
 } varion_http1_server_object;
 
